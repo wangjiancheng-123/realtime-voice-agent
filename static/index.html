@@ -1,0 +1,1245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+
+    <meta charset="UTF-8">
+
+    <title>
+        Realtime Voice Agent
+    </title>
+
+
+    <style>
+
+        body {
+            font-family: Arial, sans-serif;
+            width: 760px;
+            margin: 50px auto;
+            line-height: 1.6;
+        }
+
+
+        h2 {
+            margin-bottom: 24px;
+        }
+
+
+        button {
+            padding: 10px 24px;
+            margin-right: 10px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+
+
+        #status {
+            margin-top: 20px;
+            font-weight: bold;
+        }
+
+
+        .box {
+            margin-top: 24px;
+            padding: 18px;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+        }
+
+
+        .label {
+            font-weight: bold;
+            margin-bottom: 4px;
+        }
+
+
+        #partialText {
+            color: #777;
+            min-height: 28px;
+        }
+
+
+        #finalText {
+            font-size: 18px;
+            min-height: 28px;
+        }
+
+
+        #assistantText {
+            font-size: 18px;
+            min-height: 50px;
+            white-space: pre-wrap;
+        }
+
+    </style>
+
+</head>
+
+
+<body>
+
+
+<h2>
+    Realtime Voice Agent
+</h2>
+
+
+<button id="startBtn">
+    Start
+</button>
+
+
+<button id="stopBtn">
+    Stop
+</button>
+
+
+<div id="status">
+    Status: stopped
+</div>
+
+
+<div class="box">
+
+    <p class="label">
+        Partial ASR
+    </p>
+
+    <p id="partialText"></p>
+
+
+    <p class="label">
+        Final ASR
+    </p>
+
+    <p id="finalText"></p>
+
+
+    <p class="label">
+        Assistant
+    </p>
+
+    <p id="assistantText"></p>
+
+</div>
+
+
+<script>
+
+
+// ============================================================
+// WebSocket / Microphone
+// ============================================================
+
+let socket = null;
+
+let stream = null;
+
+let audioContext = null;
+
+let source = null;
+
+let workletNode = null;
+
+let silentGain = null;
+
+
+// ============================================================
+// TTS Playback
+// ============================================================
+
+// 当前播放的 Audio
+let currentTTSAudio = null;
+
+// 当前 Blob URL
+let currentTTSUrl = null;
+
+// 等待播放的音频队列
+let ttsAudioQueue = [];
+
+// 是否正在播放
+let isPlayingTTS = false;
+
+
+// ============================================================
+// UI
+// ============================================================
+
+function setStatus(
+    text
+) {
+
+    document
+        .getElementById(
+            "status"
+        )
+        .innerText =
+        "Status: " + text;
+}
+
+
+// ============================================================
+// Stop TTS
+//
+// Barge-in：
+//
+// 当前 Audio 停掉
+// +
+// 后面还没播放的 Audio Queue 全部清掉
+// ============================================================
+
+function stopCurrentTTSAudio() {
+
+    console.log(
+        "Stop TTS and clear queue"
+    );
+
+
+    // ========================================================
+    // 清空待播放音频
+    // ========================================================
+
+    ttsAudioQueue = [];
+
+
+    // ========================================================
+    // 停止当前 Audio
+    // ========================================================
+
+    if (
+        currentTTSAudio
+    ) {
+
+        currentTTSAudio.pause();
+
+        currentTTSAudio.currentTime =
+            0;
+
+
+        currentTTSAudio.onended =
+            null;
+
+        currentTTSAudio.onerror =
+            null;
+
+
+        currentTTSAudio =
+            null;
+    }
+
+
+    // ========================================================
+    // 清理 Blob URL
+    // ========================================================
+
+    if (
+        currentTTSUrl
+    ) {
+
+        URL.revokeObjectURL(
+            currentTTSUrl
+        );
+
+
+        currentTTSUrl =
+            null;
+    }
+
+
+    isPlayingTTS =
+        false;
+}
+
+
+// ============================================================
+// Play Next TTS Chunk
+// ============================================================
+
+async function playNextTTSChunk() {
+
+
+    // --------------------------------------------------------
+    // 已经有一段正在播放
+    // --------------------------------------------------------
+
+    if (
+        isPlayingTTS
+    ) {
+        return;
+    }
+
+
+    // --------------------------------------------------------
+    // Queue 为空
+    // --------------------------------------------------------
+
+    if (
+        ttsAudioQueue.length === 0
+    ) {
+        return;
+    }
+
+
+    isPlayingTTS =
+        true;
+
+
+    // ========================================================
+    // FIFO
+    // ========================================================
+
+    const arrayBuffer =
+        ttsAudioQueue.shift();
+
+
+    // ========================================================
+    // ArrayBuffer -> Blob
+    // ========================================================
+
+    const blob =
+        new Blob(
+            [arrayBuffer],
+            {
+                type: "audio/mpeg"
+            }
+        );
+
+
+    // ========================================================
+    // Blob -> URL
+    // ========================================================
+
+    const audioUrl =
+        URL.createObjectURL(
+            blob
+        );
+
+
+    currentTTSUrl =
+        audioUrl;
+
+
+    // ========================================================
+    // Audio
+    // ========================================================
+
+    const audio =
+        new Audio(
+            audioUrl
+        );
+
+
+    currentTTSAudio =
+        audio;
+
+
+    setStatus(
+        "assistant speaking"
+    );
+
+
+    // ========================================================
+    // 当前 Chunk 播完
+    // ========================================================
+
+    audio.onended = () => {
+
+        console.log(
+            "TTS chunk playback finished"
+        );
+
+
+        if (
+            currentTTSUrl
+        ) {
+
+            URL.revokeObjectURL(
+                currentTTSUrl
+            );
+        }
+
+
+        currentTTSUrl =
+            null;
+
+        currentTTSAudio =
+            null;
+
+        isPlayingTTS =
+            false;
+
+
+        // ====================================================
+        // Queue 还有的话继续下一段
+        // ====================================================
+
+        if (
+            ttsAudioQueue.length > 0
+        ) {
+
+            playNextTTSChunk();
+
+        } else {
+
+            setStatus(
+                "listening"
+            );
+        }
+    };
+
+
+    // ========================================================
+    // Error
+    // ========================================================
+
+    audio.onerror = (
+        error
+    ) => {
+
+        console.error(
+            "TTS playback error:",
+            error
+        );
+
+
+        if (
+            currentTTSUrl
+        ) {
+
+            URL.revokeObjectURL(
+                currentTTSUrl
+            );
+        }
+
+
+        currentTTSUrl =
+            null;
+
+        currentTTSAudio =
+            null;
+
+        isPlayingTTS =
+            false;
+
+
+        // 一个 chunk 出错
+        // 尝试继续下一个
+        playNextTTSChunk();
+    };
+
+
+    // ========================================================
+    // Play
+    // ========================================================
+
+    try {
+
+        await audio.play();
+
+    } catch (error) {
+
+        console.error(
+            "audio.play failed:",
+            error
+        );
+
+
+        if (
+            currentTTSUrl
+        ) {
+
+            URL.revokeObjectURL(
+                currentTTSUrl
+            );
+        }
+
+
+        currentTTSUrl =
+            null;
+
+        currentTTSAudio =
+            null;
+
+        isPlayingTTS =
+            false;
+    }
+}
+
+
+// ============================================================
+// Add TTS Audio To Queue
+// ============================================================
+
+function enqueueTTSAudio(
+    arrayBuffer
+) {
+
+    console.log(
+        "TTS chunk received:",
+        arrayBuffer.byteLength,
+        "bytes"
+    );
+
+
+    ttsAudioQueue.push(
+        arrayBuffer
+    );
+
+
+    console.log(
+        "TTS queue size:",
+        ttsAudioQueue.length
+    );
+
+
+    // 如果当前没播
+    // 立即播放
+    playNextTTSChunk();
+}
+
+
+// ============================================================
+// Handle JSON Message
+// ============================================================
+
+function handleServerMessage(
+    data
+) {
+
+
+    // ========================================================
+    // Barge-in
+    // ========================================================
+
+    if (
+        data.type ===
+        "stop_audio"
+    ) {
+
+        console.log(
+            "Barge-in: stop audio"
+        );
+
+
+        stopCurrentTTSAudio();
+
+
+        setStatus(
+            "speaking"
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // Speech Start
+    // ========================================================
+
+    if (
+        data.type ===
+        "speech_start"
+    ) {
+
+        setStatus(
+            "speaking"
+        );
+
+
+        document
+            .getElementById(
+                "partialText"
+            )
+            .innerText =
+            "";
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // Speech End
+    // ========================================================
+
+    if (
+        data.type ===
+        "speech_end"
+    ) {
+
+        setStatus(
+            "recognizing..."
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // Partial ASR
+    // ========================================================
+
+    if (
+        data.type ===
+        "asr_partial"
+    ) {
+
+        document
+            .getElementById(
+                "partialText"
+            )
+            .innerText =
+            data.text;
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // Final ASR
+    // ========================================================
+
+    if (
+        data.type ===
+        "asr_final"
+    ) {
+
+        document
+            .getElementById(
+                "finalText"
+            )
+            .innerText =
+            data.text;
+
+
+        document
+            .getElementById(
+                "partialText"
+            )
+            .innerText =
+            "";
+
+
+        setStatus(
+            "thinking..."
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // LLM Start
+    // ========================================================
+
+    if (
+        data.type ===
+        "llm_start"
+    ) {
+
+        document
+            .getElementById(
+                "assistantText"
+            )
+            .innerText =
+            "";
+
+
+        setStatus(
+            "thinking..."
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // LLM Token
+    // ========================================================
+
+    if (
+        data.type ===
+        "llm_token"
+    ) {
+
+        document
+            .getElementById(
+                "assistantText"
+            )
+            .innerText +=
+            data.token;
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // LLM End
+    //
+    // 注意：
+    // LLM 完了，不代表 TTS 播放完。
+    // ========================================================
+
+    if (
+        data.type ===
+        "llm_end"
+    ) {
+
+        console.log(
+            "LLM generation finished"
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // TTS Chunk Metadata
+    // ========================================================
+
+    if (
+        data.type ===
+        "tts_audio"
+    ) {
+
+        console.log(
+            "TTS chunk coming:",
+            data.chunk_id
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // Safe server-side error (no transcript or credentials)
+    // ========================================================
+
+    if (
+        data.type ===
+        "server_error"
+    ) {
+
+        stopCurrentTTSAudio();
+
+
+        setStatus(
+            data.message || "server error"
+        );
+
+
+        return;
+    }
+
+
+    // ========================================================
+    // 所有 TTS 已经从服务端发送结束
+    //
+    // 但前端 Audio Queue 可能还没播放完。
+    // ========================================================
+
+    if (
+        data.type ===
+        "tts_end"
+    ) {
+
+        console.log(
+            "All TTS chunks received:",
+            data.total_chunks
+        );
+
+
+        return;
+    }
+
+
+    console.log(
+        "Unknown message:",
+        data
+    );
+}
+
+
+// ============================================================
+// START
+// ============================================================
+
+document
+    .getElementById(
+        "startBtn"
+    )
+    .onclick =
+    async () => {
+
+
+    // ========================================================
+    // 防止重复 Start
+    // ========================================================
+
+    if (
+        socket
+        &&
+        (
+            socket.readyState
+            === WebSocket.OPEN
+            ||
+            socket.readyState
+            === WebSocket.CONNECTING
+        )
+    ) {
+
+        console.log(
+            "WebSocket already exists"
+        );
+
+        return;
+    }
+
+
+    // ========================================================
+    // WebSocket
+    // ========================================================
+
+    const websocketProtocol =
+        window.location.protocol === "https:"
+            ? "wss:"
+            : "ws:";
+
+
+    const websocketUrl =
+        `${websocketProtocol}//${window.location.host}/ws/audio`;
+
+
+    socket =
+        new WebSocket(
+            websocketUrl
+        );
+
+
+    socket.binaryType =
+        "arraybuffer";
+
+
+    // ========================================================
+    // Connected
+    // ========================================================
+
+    socket.onopen =
+        async () => {
+
+        console.log(
+            "WebSocket connected"
+        );
+
+
+        try {
+
+            // =================================================
+            // Microphone
+            // =================================================
+
+            stream =
+                await navigator
+                    .mediaDevices
+                    .getUserMedia({
+
+                        audio: {
+
+                            channelCount:
+                                1,
+
+                            echoCancellation:
+                                true,
+
+                            noiseSuppression:
+                                true,
+
+                            autoGainControl:
+                                true
+                        }
+                    });
+
+
+            // =================================================
+            // Audio Context
+            // =================================================
+
+            audioContext =
+                new AudioContext({
+
+                    sampleRate:
+                        16000
+                });
+
+
+            console.log(
+                "actual sample rate:",
+                audioContext.sampleRate
+            );
+
+
+            // =================================================
+            // Worklet
+            // =================================================
+
+            await audioContext
+                .audioWorklet
+                .addModule(
+                    "/static/audio-processor.js?v=4"
+                );
+
+
+            source =
+                audioContext
+                    .createMediaStreamSource(
+                        stream
+                    );
+
+
+            workletNode =
+                new AudioWorkletNode(
+                    audioContext,
+                    "audio-processor",
+                    {
+                        processorOptions: {
+                            targetSampleRate:
+                                16000
+                        }
+                    }
+                );
+
+
+            // =================================================
+            // PCM16 -> WebSocket
+            // =================================================
+
+            workletNode
+                .port
+                .onmessage =
+                (event) => {
+
+                if (
+                    socket
+                    &&
+                    socket.readyState
+                    === WebSocket.OPEN
+                ) {
+
+                    socket.send(
+                        event.data
+                    );
+                }
+            };
+
+
+            source.connect(
+                workletNode
+            );
+
+
+            // Keep the worklet in the active audio graph without feeding the
+            // microphone back to the speakers.
+            silentGain =
+                audioContext.createGain();
+
+            silentGain.gain.value =
+                0;
+
+            workletNode.connect(
+                silentGain
+            );
+
+            silentGain.connect(
+                audioContext.destination
+            );
+
+
+            setStatus(
+                "listening"
+            );
+
+
+            console.log(
+                "Audio pipeline started"
+            );
+
+
+        } catch (error) {
+
+            console.error(
+                "Microphone initialization error:",
+                error
+            );
+
+
+            setStatus(
+                "microphone error"
+            );
+        }
+    };
+
+
+    // ========================================================
+    // Server -> Browser
+    // ========================================================
+
+    socket.onmessage =
+        async (
+            event
+        ) => {
+
+
+        // ====================================================
+        // Binary = TTS MP3 Chunk
+        // ====================================================
+
+        if (
+            event.data
+            instanceof
+            ArrayBuffer
+        ) {
+
+            enqueueTTSAudio(
+                event.data
+            );
+
+
+            return;
+        }
+
+
+        // ====================================================
+        // JSON
+        // ====================================================
+
+        try {
+
+            const data =
+                JSON.parse(
+                    event.data
+                );
+
+
+            handleServerMessage(
+                data
+            );
+
+
+        } catch (error) {
+
+            console.error(
+                "Failed to parse message:",
+                error,
+                event.data
+            );
+        }
+    };
+
+
+    // ========================================================
+    // Close
+    // ========================================================
+
+    socket.onclose =
+        () => {
+
+        console.log(
+            "WebSocket closed"
+        );
+
+
+        socket =
+            null;
+
+
+        // Reuse the stop handler so an unexpected disconnect also turns off
+        // microphone tracks and closes the AudioContext.
+        document
+            .getElementById(
+                "stopBtn"
+            )
+            .click();
+    };
+
+
+    // ========================================================
+    // Error
+    // ========================================================
+
+    socket.onerror =
+        (
+            error
+        ) => {
+
+        console.error(
+            "WebSocket error:",
+            error
+        );
+
+
+        setStatus(
+            "websocket error"
+        );
+    };
+};
+
+
+// ============================================================
+// STOP
+// ============================================================
+
+document
+    .getElementById(
+        "stopBtn"
+    )
+    .onclick =
+    async () => {
+
+
+    // ========================================================
+    // Stop TTS
+    // ========================================================
+
+    stopCurrentTTSAudio();
+
+
+    // ========================================================
+    // Worklet
+    // ========================================================
+
+    if (
+        workletNode
+    ) {
+
+        workletNode.disconnect();
+
+        workletNode =
+            null;
+    }
+
+
+    if (
+        silentGain
+    ) {
+
+        silentGain.disconnect();
+
+        silentGain =
+            null;
+    }
+
+
+    // ========================================================
+    // Source
+    // ========================================================
+
+    if (
+        source
+    ) {
+
+        source.disconnect();
+
+        source =
+            null;
+    }
+
+
+    // ========================================================
+    // Microphone
+    // ========================================================
+
+    if (
+        stream
+    ) {
+
+        stream
+            .getTracks()
+            .forEach(
+                track =>
+                    track.stop()
+            );
+
+
+        stream =
+            null;
+    }
+
+
+    // ========================================================
+    // AudioContext
+    // ========================================================
+
+    if (
+        audioContext
+    ) {
+
+        try {
+
+            await audioContext.close();
+
+        } catch (
+            error
+        ) {
+
+            console.error(
+                "AudioContext close error:",
+                error
+            );
+        }
+
+
+        audioContext =
+            null;
+    }
+
+
+    // ========================================================
+    // WebSocket
+    // ========================================================
+
+    if (
+        socket
+    ) {
+
+        if (
+            socket.readyState
+            === WebSocket.OPEN
+            ||
+            socket.readyState
+            === WebSocket.CONNECTING
+        ) {
+
+            socket.close();
+        }
+
+
+        socket =
+            null;
+    }
+
+
+    setStatus(
+        "stopped"
+    );
+
+
+    console.log(
+        "Voice agent stopped"
+    );
+};
+
+
+</script>
+
+
+</body>
+
+</html>

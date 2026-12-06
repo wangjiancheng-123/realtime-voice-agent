@@ -1,0 +1,9 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+numpy==2.2.5
+torch==2.7.0
+silero-vad==5.1.2
+faster-whisper==1.1.1
+openai==1.78.1
+edge-tts==7.0.2
+python-dotenv==1.1.0
